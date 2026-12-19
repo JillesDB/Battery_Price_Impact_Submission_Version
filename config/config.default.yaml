@@ -1,0 +1,170 @@
+# Paper 6 / Topic 2 — default configuration.
+# Values marked `null` are placeholders; final numbers will be pinned later.
+# Tunable knobs are overridden on the CLI from shell_scripts/job_*.sh.
+# Author-editable knobs never live here — this file holds defaults only.
+
+# ---- Study scope ---------------------------------------------------------
+zone: DK1
+seed: 12                 # integer, threads through every stochastic step
+
+# ---- Common price grid (EPEX bounds, EUR/MWh) ----------------------------
+price_grid:
+  min: -500
+  max: 4000
+  step: 0.01               # resolution in EUR/MWh
+
+# ---- Simplification (clustering accelerator only) ------------------------
+simplification:
+  n_steps: 100             # breakpoints per simplified curve (sensitivity-tunable)
+  gmm_components: 2        # locked by the Investigating Bidding Curves paper
+  gmm_scope: hour_of_day   # fit one GMM per hour-of-day (0..23) over full period
+
+# ---- Day-sequence clustering ---------------------------------------------
+clustering:
+  n_clusters: null
+  linkage_method: ward     # scipy linkage method; "average" is the paper alternative
+  cut_criterion: maxclust  # scipy fcluster criterion
+  k_grid: null             # list of K to sweep for silhouette
+  min_member_days: null    # target lower bound (~20-30) for scenario formation
+
+# ---- Battery techno-economics --------------------------------------------
+battery:
+  p_mw: 250                # per-player power rating used inside the LP (numerical scale)
+  duration_h: 1.0          # battery duration in hours; e_mwh = p_mw × duration_h.
+                           # Use 1.0 (1h) for the legacy default, 2.0 (2h) or 4.0 (4h)
+                           # for standard commercial BESS specs. Overridable via CLI
+                           # (--duration-h) on stage 4; downstream stages read the value
+                           # from this config field so keep it consistent across a run.
+  eta: 0.95                # one-way efficiency
+  soc_min: 0.05            # fractional SoC lower bound
+  soc_max: 0.95            # fractional SoC upper bound
+  soc_initial: 0.5         # fractional starting SoC (single-player default; per-player heterogeneity is set at CLI)
+  # Wang-Udell (2026) literal mean-CVaR objective:
+  #   maximize  (1 - lambda) * E[R]  -  lambda * CVaR_alpha(loss)
+  #   CVaR_alpha(loss) = tau + (1 / ((1 - alpha) * S)) * sum_s max(0, loss_s - tau)
+  lambda: 0.5              # mean-CVaR weight. 0 = risk-neutral, 1 = pure -CVaR maximization
+  alpha: 0.95              # CVaR confidence level (Wang-Udell literal). Large alpha = risk-averse
+  economics:
+    # Sources: Danish Energy Agency Technology Data for Energy Storage,
+    # 2024 update, Chapter 180 (Lithium-Ion Battery).
+    capex_per_mwh_eur: 180000
+    capex_per_mw_eur: 100000
+    opex_frac_of_capex: 0.02
+    degradation_rate: 0.02
+    discount_rate: 0.07
+    npv_lifetime_years: 20
+    # Intraday-market uplift proxy. Computed per scenario, per hour, only on
+    # DA volume that was OFFERED but NOT CLEARED. Rejected round-trip capacity
+    # ≡ min(rejected_discharge_MWh, rejected_charge_MWh) is arbitraged on ID
+    # at an ID peak-trough spread proxied as `id_spread_ratio × day's DA
+    # peak-trough spread`, with round-trip revenue captured at η². This ties
+    # the ID uplift to (i) each scenario's specific DA volatility --- high-
+    # price days imply larger ID spreads, in line with the co-movement
+    # documented for German continuous ID by \citet{KieselParaschiv2017}
+    # (β_ID/DA ≈ 1.5-2) and \citet{KremerKieselParaschiv2020} (β ≈ 1.6),
+    # (ii) the specific bid schedule chosen by the LP --- widening rejects
+    # more DA volume, so more capacity falls through to ID --- and (iii) the
+    # sequential-markets fallback logic of \citet{LohndorfWozabalMinner2013}
+    # and \citet{Boomsma2014}. Setting id_uplift_enabled: false suppresses
+    # the ID uplift line entirely (report DA-only).
+    id_uplift_enabled: true
+    id_spread_ratio: 1.5
+
+# ---- Fleet / anticipatory-game defaults (stage 4) ------------------------
+# Stage 4 solves a Nash-adherent, damped best-response game across N players.
+# Each player's LP is sized to battery.p_mw (per-player scale). Players
+# ANTICIPATE the aggregate fleet impact at fleet_capacity_gw by tiling each
+# player's bid to fleet_capacity_gw / n_players and re-clearing raw curves
+# to derive an anticipated dMCP that feeds back into the next iteration.
+stage4:
+  n_players: 5                          # number of SoC-heterogeneous players
+  soc_mode: heterogeneous               # heterogeneous | homogeneous
+  sigma_list: [0.2, 0.3, 0.4, 0.5, 0.6] # per-player initial SoC (used when heterogeneous)
+  sigma_single: 0.5                     # initial SoC (used when homogeneous)
+  fleet_capacity_gw: 30                 # anticipated total fleet size (GW)
+  id_regime: moderate                   # off | low | moderate | high — ID uplift regime
+  n_iter: 25                            # best-response iterations (1 = single-shot, no anticipation)
+  fp_tol: 0.1                           # convergence tolerance on max|dMCP_k - dMCP_{k-1}|
+  damping_gamma: 0.15                   # KM step on anticipated dMCP; small γ needed because
+                                        # T is anti-monotone at peak-scarcity hours (|dT/dπ|>1)
+  km_stabilisation: "off"               # "off" | "adaptive_gamma" (Hobbs-Metzler-Pang 2000)
+                                        # halves γ when sup-norm grows; restores on contraction.
+  cv_theta: 1.0                         # conjectural-variation share θ ∈ (0,1] on the aggregate
+                                        # anticipation. 1.0 = full Cournot; <1 = partial (empirical
+                                        # calibration ~0.2-0.5, Bresnahan 1981 AER).
+  # Price-maker own-impact QP (turns the per-player LP into a convex QP).
+  # mode="off"          → Wang-Udell price-taker LP, bit-for-bit as before.
+  # mode="local_slope"  → adds  − k_t · τ · q²  to each hour's per-scenario
+  #                       revenue, where k_t is a FROZEN per-cluster secant
+  #                       of the residual supply-demand curve, anchored at
+  #                       the pre-battery baseline MCP and probed over
+  #                       ±epsilon_mw (auto → fleet_capacity_mw when 0).
+  #                       τ = fleet_capacity_mw / (n_players · per_player_lp_mw)
+  #                       is the fleet-tiling factor that lifts the LP
+  #                       quantity to physical scale. The frozen-secant
+  #                       anchor (vs the pre-2026-07-22 iterate-anchored
+  #                       local probe) prevents the pmls QP from chasing
+  #                       its tail into trading collapse — see
+  #                       memory/reference_km_stabilisation_lit.md.
+  # slope_cap caps k_t from above (EUR/MWh per MW). The 0.5 default is a
+  # conservative upper bound anchored to DE 2021-22 gas-crisis scarcity
+  # residual slopes; steeper values likely reflect nearly-vertical curve
+  # segments and would produce ill-conditioned QPs.
+  price_maker:
+    mode: "off"            # "off" | "local_slope" (quoted: bare off is YAML bool)
+    epsilon_mw: 0          # secant band half-width (MW); 0 → auto to fleet_capacity_mw
+    slope_cap: 0.5         # k cap (EUR/MWh per MW)
+
+  # Intraday-market option-value in the LP objective (Aspect 5, 2026-09-16).
+  # Adds  + rho_ID · eta² · S_DA(s) · q_rt(s)  per scenario, where q_rt(s) is
+  # the round-trip volume rescuable in ID from rejected DA bids. Softens the
+  # tail cost of aggressive DA bids and lets the LP bid slightly more
+  # aggressively. Mapping:
+  #   off      -> rho_ID = 0.00 (DA-only baseline, Wang-Udell comparable)
+  #   very_low -> rho_ID = 0.25 (heavy cannibalisation, deeply illiquid ID)
+  #   low      -> rho_ID = 0.50 (headline default; nominal K-P 1.5 × 0.7 friction × 0.5 cannib.)
+  #   moderate -> rho_ID = 0.75 (mild cannibalisation, current-era with some storage)
+  #   high     -> rho_ID = 1.00 (upper defensible bound, no cannibalisation)
+  # See project_id_option_calibration.md for the discount derivation.
+  id_option_strength: "low"
+  rho_rl: 0.0               # residual-load-dependent re-pricing of sell bids, strength in [0, 1]
+                            # (De Blauwe et al. regime curves; see rl_bid_uplift in
+                            # derive_battery_bids.py). 0 = off (headline). CLI: --rho-rl.
+
+# ---- Capacity sweep (stage 8) --------------------------------------------
+sweep:
+  # 2026-09-16 headline panel (2-12 GW range, 15 GW stretch). Empirically
+  # demonstrated clean-convergence range in previous KM runs; 20 GW is the
+  # published ceiling but cluster-3 KM pathologies emerge above ~15 GW.
+  # See project_capacity_ceiling.md.
+  capacity_grid_gw: [0, 2, 4, 6, 8, 10, 12, 15]
+  reuse_bids: true          # if a matching stage-4 RUN_TAG exists, reuse it; else derive
+
+# ---- Fixed-point convergence tolerance (legacy alias, threaded end-to-end) --
+representative_mode: medoid   # "member_days" (default, B) or "medoid" (A)
+
+# ---- Gas marginal-cost band (analyze_bid_anchoring.py) -------------------
+# Cross-check band for the volume-weighted discharge bid prices (Anand et al.).
+# Preferred: computed per hour as MC = TTF/0.55 + EUA*0.37 when fuel series are
+# present under data/; otherwise this pinned constant band (EUR/MWh) is used.
+# Default range brackets 2024-2025 CCGT SRMC: TTF ~25-45 EUR/MWh_th at 55%
+# efficiency (45-82) plus EUA ~60-90 EUR/t * 0.37 t/MWh (22-33).
+gas_mc_band_eur: [60, 120]
+
+# ---- Optional 2030 generation-mix overlay --------------------------------
+mix_overlay_enabled: false
+mix_overlay:
+  target_mix: null         # capacity shares by technology
+  hourly_vre_profile: null # path relative to data/
+
+# ---- LP solver -----------------------------------------------------------
+solver:
+  name: CLARABEL           # fallback: ECOS
+  verbose: false
+
+# ---- Paths (relative to repo root; overridable on CLI) -------------------
+paths:
+  data: data
+  results: results
+  bidding_zone: denmark 1  # run-config identifier / output subfolder (canonical)
+  zone_folder: denmark 1   # kept for backward compatibility (output subfolder name)

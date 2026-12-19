@@ -1,0 +1,14 @@
+# Inputs are downloaded or built by the scripts; results are written by the pipeline.
+data/*
+!data/spain/
+data/spain/*
+!data/spain/raw/
+data/spain/raw/*
+!data/spain/raw/omie/
+data/spain/raw/omie/*
+!data/spain/raw/omie/units/
+data/spain/raw/omie/units/*
+!data/spain/raw/omie/units/LISTA_UNIDADES_20261014.csv
+results/
+__pycache__/
+*.pyc

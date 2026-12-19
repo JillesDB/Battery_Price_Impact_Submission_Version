@@ -1,0 +1,10 @@
+numpy>=1.26
+pandas>=2.0
+scipy>=1.11
+scikit-learn>=1.3
+cvxpy>=1.5
+clarabel>=0.9
+matplotlib>=3.8
+pyyaml>=6.0
+entsoe-py>=0.6     # fetch_spain_drivers.py only
+# gurobipy          # optional; the paper's runs used Gurobi 13.0.2 through cvxpy 1.9.2
